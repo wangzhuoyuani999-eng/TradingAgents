@@ -237,17 +237,18 @@ def main() -> None:
             passed[col] = np.nan
         passed[col] = pd.to_numeric(passed[col], errors="coerce")
 
-    # 硬门槛（CANSLIM 的 C 与 A）：季净利同比 ≥ +20%，营收同比 ≥ +10%
+    # 硬门槛（CANSLIM 的 C 与 A）：季净利同比 ≥ +10%，营收同比 ≥ +10%
+# 2026-11-30 v1.3：净利门槛 20% → 10%（双择时口径回测改善 31.8%，见 research/策略迭代日志.md）
     # 缺数据的**不放行**（否则限流会把不合格的票带进来），但单独列出来供人工复核。
     before = len(passed)
     has_data = passed["yoy_net"].notna()
     gate = passed[
         has_data
-        & (passed["yoy_net"] >= 20)
+        & (passed["yoy_net"] >= 10)
         & (passed["yoy_rev"] >= 10)
     ].copy()
     missing = passed[~has_data]
-    print(f"  基本面硬门槛（净利≥+20%、营收≥+10%）后 {len(gate)}/{before} 只"
+    print(f"  基本面硬门槛（净利≥+10%、营收≥+10%）后 {len(gate)}/{before} 只"
           f"（另 {len(missing)} 只无财务数据，已剔除）")
     passed = gate
 
