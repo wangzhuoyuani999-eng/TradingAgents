@@ -96,6 +96,51 @@ LLM 尽调报告直接指出这点，并把当天的形态与量能信息作废�
 所以技术指标仍走雅虎。但多数指标只用 Close/High/Low/Volume，**不用 Open**，
 影响仅限形态/跳空类判断。
 
+### #10 尽调报"无可用数据"——**先查符号形态，别急着怪接口**（2026-11-30 一整天栽在这里）
+
+**现象**：`diligence.py --tickers 600885,002415` 连跑 5 次，全部"该区间没有任何可用行"，
+评级给出 **Hold / Underweight / Sell**（同一只票两次跑出相反结论）。报告里写着
+"`600885` 为不带交易所后缀的代码形式……可能是代码映射错误/标的未覆盖"——
+**分析师其实已经把病因说出来了，我们却当成数据源故障排查了一上午**。
+
+**真正的根因（按因果顺序，不是并列）**：
+
+1. `--tickers 600885` 传的是**裸 6 位码**，而 `eastmoney/client.py` 的 `is_cn_symbol()`
+   当时只认带 `.SS` / `.SZ` 后缀的写法 → 东财直接抛
+   `NoMarketDataError("Eastmoney covers A-shares only")`；
+2. 路由于是回落到 yfinance → 雅虎对 A 股返回 **429** 或 `YFTzMissingError`；
+3. 真实报错因此**总是显示成雅虎限流**。`get_stock_data` 手动验证"正常"，是因为我手动敲的是
+   `600885.SS` —— **这个对照把病因掩盖了一整天**。
+
+**次要问题（真实存在，但不是本次主因）**：`technical_indicators` 只有 `yfinance` 一家，
+即使符号写对，指标也仍是单点；东财限流时返回 `data: null`（HTTP 200）又被读成"该区间无 K 线"，
+进一步让分析师断言"标的未被覆盖"。
+
+**修法（全部已落地）**：
+
+1. `is_cn_symbol()` **接受裸 6 位码**，`to_secid()` / `secucode()` 按前缀推断交易所
+   （6→SH、0/3→SZ、4/8→BJ）；带后缀的老写法行为不变；
+2. 新增 `vendors/eastmoney/indicators.py`：用东财 OHLCV **本地计算** 13 个指标
+   （`close_50_sma` / `close_200_sma` / `close_10_ema` / `macd` / `macds` / `macdh` / `rsi` /
+   `boll` / `boll_ub` / `boll_lb` / `atr` / `vwma` / `mfi`），RSI/ATR 用 Wilder 平滑对齐 stockstats；
+   `router.py` 映射加 `eastmoney`，`default_config.py` 改 `technical_indicators = "eastmoney,yfinance"`；
+3. `client.kline()` 对空 payload **重试 3 次**，仍空抛 `VendorUnavailableError`
+   （＝供应商故障，不代表标的有问题）；只有格式正常而 klines 为空才算真无数据（返回 `[]`）；
+4. `vendors/yahoo/snapshot.py` 的 `_verified_rows()` 对 A 股改走东财 —— 它原来只走
+   `load_ohlcv`（＝雅虎），所以"**确定性核验快照**"对 A 股永远返回 `NO_DATA_AVAILABLE`，
+   分析师只能在报告里写"精确数值无法交叉校验"；
+5. 回归测试：`tests/test_eastmoney_indicators.py`（13 指标 + 数学恒等式）、
+   `tests/test_eastmoney_client.py`（裸码解析、限流归类、重试、空区间）。
+
+**判读纪律（记住这条，比记接口更重要）**：
+
+- 报告里凡出现"无法定价 / 数据不可用 / 不设价位"，该轮评级**一律按「未覆盖」处理**，不得作为买卖依据；
+- 排查顺序改成：**① 符号形态（有无后缀）→ ② 单只能不能拉 → ③ 接口是不是限流 → ④ 财务**，
+  别一上来就怀疑数据源；
+- 手动验证必须**用和流水线完全一样的入参**（裸码就测裸码），否则验的是另一个问题。
+
+**已知边界**：当日 bar 没成形时（盘前/盘中早段），任何源都算不出"今天"的指标值 —— 物理限制，不是故障。
+
 ## 三、排错顺序
 
 数据不对时按这个顺序查，别跳步：

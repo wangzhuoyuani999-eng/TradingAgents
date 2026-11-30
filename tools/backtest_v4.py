@@ -151,7 +151,8 @@ def sell_proceeds(price: float, shares: int) -> float:
 
 
 def run_variant(books: dict[str, pd.DataFrame], regime200: dict, regime20: dict,
-                gate_open: dict | None, timing: bool | str, capital: float = 100_000.0) -> dict:
+                gate_open: dict | None, timing: bool | str, capital: float = 100_000.0,
+                entry_band: bool = False) -> dict:
     """逐日盯市撮合。gate_open: {code: set(可买日期)}，None 表示不设门槛。"""
     dates = sorted({d for df in books.values() for d in df["date"].tolist()})
     idx_pos: dict[str, dict[str, int]] = {
@@ -195,6 +196,10 @@ def run_variant(books: dict[str, pd.DataFrame], regime200: dict, regime20: dict,
             if i is None:
                 continue
             px = float(df["open"].iloc[i]) * (1 + SLIPPAGE)
+            if entry_band:
+                ma20_i = float(df["ma20"].iloc[i])
+                if not (0.995 * ma20_i <= px <= 1.02 * ma20_i):
+                    continue  # 实盘买区约束：只在 MA20×0.995~1.02 内才买
             budget = min(equity_now / MAX_POS, cash)
             shares = int(budget / px // 100) * 100
             if shares <= 0:
@@ -303,7 +308,7 @@ def main() -> int:
             print(f"  …载入 {idx}/{len(pool)}")
     print(f"可用标的 {len(books)} 只，交易日 {len({d for df in books.values() for d in df['date']})} 个")
 
-    print("预计算财务门槛（20/10 与 10/5）…")
+    print("预计算财务门槛（v1.3：10/10 与 10/5）…")
     for code, df in books.items():
         hist = bf.fetch_history(code)
         if not hist:
@@ -312,7 +317,7 @@ def main() -> int:
             continue
         ok, ok_loose = set(), set()
         for d in df["date"].tolist():
-            if bf.gate_ok(hist, d, 20.0, 10.0)[0]:
+            if bf.gate_ok(hist, d, 10.0, 10.0)[0]:
                 ok.add(d)
             if bf.gate_ok(hist, d, 10.0, 5.0)[0]:
                 ok_loose.add(d)
@@ -325,17 +330,20 @@ def main() -> int:
 
     variants = [
         ("趋势 only（无门槛无择时）", None, False),
-        ("趋势 + 门槛 20/10", gate_cache, False),
+        ("趋势 + 门槛 10/10（v1.3）", gate_cache, False),
         ("趋势 + 门槛 10/5", gate_l20, False),
         ("趋势 + MA200 择时（现行）", None, "ma200"),
         ("趋势 + MA20 解锁（替代解锁）", None, "ma20"),
-        ("趋势 + 20/10 + MA200 择时（生产配置）", gate_cache, "ma200"),
-        ("趋势 + 20/10 + MA20 解锁", gate_cache, "ma20"),
+        ("趋势 + 10/10 + MA200 择时", gate_cache, "ma200"),
+        ("趋势 + 10/10 + MA20 解锁（生产配置）", gate_cache, "ma20"),
+        ("趋势 + MA20 解锁 + 买区约束", None, "ma20"),
+        ("趋势 + 10/10 + MA20 解锁 + 买区约束", gate_cache, "ma20"),
     ]
 
     rows = []
     for label, gate, timing in variants:
-        st = run_variant(books, regime200, regime20, gate, timing, args.capital)
+        band = "买区约束" in label
+        st = run_variant(books, regime200, regime20, gate, timing, args.capital, entry_band=band)
         rows.append({"variant": label, **{k: v for k, v in st.items() if k not in ("equity", "trades_detail")}})
         print(f"  {label:34s} 成交 {st['trades']:3d}  胜率 {st['win_rate']*100:5.1f}%  "
               f"均值 {st['avg']*100:+.2f}%  PF {st['pf']:5.2f}  "
