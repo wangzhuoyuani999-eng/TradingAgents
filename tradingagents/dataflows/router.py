@@ -20,6 +20,7 @@ from tradingagents.dataflows.vendors.alpha_vantage import (
 from tradingagents.dataflows.vendors.eastmoney import (
     get_fundamentals as get_eastmoney_fundamentals,
     get_global_news as get_eastmoney_global_news,
+    get_indicators as get_eastmoney_indicators,
     get_news as get_eastmoney_news,
     get_stock_data as get_eastmoney_stock_data,
 )
@@ -110,6 +111,7 @@ VENDOR_METHODS = {
     # technical_indicators
     "get_indicators": {
         "alpha_vantage": get_alpha_vantage_indicator,
+        "eastmoney": get_eastmoney_indicators,
         "yfinance": get_stock_stats_indicators_window,
     },
     # fundamental_data

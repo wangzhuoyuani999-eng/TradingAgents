@@ -162,7 +162,7 @@ def build_default_config() -> dict:
             # analysts rightly discarded). Eastmoney raises for non-CN symbols,
             # so US tickers still fall through to Yahoo.
             "core_stock_apis": "eastmoney,yfinance",  # eastmoney covers .SS/.SZ
-            "technical_indicators": "yfinance",  # Options: alpha_vantage, yfinance
+            "technical_indicators": "eastmoney,yfinance",  # eastmoney computes locally from its own OHLCV; yahoo throttles A-shares
             # Statements come from SEC EDGAR as filed (US filers), then Yahoo; the
         # overview and insider tools, which SEC EDGAR does not serve, from Yahoo.
         "fundamental_data": "eastmoney,sec_edgar,yfinance",  # eastmoney covers .SS/.SZ

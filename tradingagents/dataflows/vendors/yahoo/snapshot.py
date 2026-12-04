@@ -17,6 +17,10 @@ from stockstats import wrap
 
 from tradingagents.dataflows.errors import NoMarketDataError
 from tradingagents.dataflows.symbols import normalize_symbol
+from tradingagents.dataflows.vendors.eastmoney.client import (
+    is_cn_symbol,
+    kline as eastmoney_kline,
+)
 from tradingagents.dataflows.vendors.yahoo.common import price_text
 from tradingagents.dataflows.vendors.yahoo.ohlcv import load_ohlcv
 
@@ -34,7 +38,32 @@ def _verified_rows(symbol: str, as_of_date: str) -> pd.DataFrame:
     ``load_ohlcv`` already normalizes the Date column and filters out
     look-ahead rows, but we re-apply the cutoff defensively — this is a
     verification path, so it must not trust its input to be pre-filtered.
+
+    A-shares come from Eastmoney: ``load_ohlcv`` is Yahoo-only, so for CN symbols
+    this snapshot always answered "no price rows" and the analyst had to report
+    that its numbers could not be cross-checked (2026-11-30). Eastmoney carries
+    the same forward-adjusted daily bars the rest of the pipeline uses.
     """
+    if is_cn_symbol(symbol):
+        end = as_of_date.replace("-", "")
+        beg = (pd.Timestamp(as_of_date) - pd.Timedelta(days=520)).strftime("%Y%m%d")
+        rows = [r for r in eastmoney_kline(symbol, beg, end) if r["date"] <= as_of_date]
+        if not rows:
+            raise NoMarketDataError(symbol, normalize_symbol(symbol), "no price rows")
+        df = pd.DataFrame(rows).rename(
+            columns={
+                "date": "Date",
+                "open": "Open",
+                "high": "High",
+                "low": "Low",
+                "close": "Close",
+                "volume": "Volume",
+            }
+        )
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+        df = df.dropna(subset=["Date"]).sort_values("Date")
+        return df[["Date", "Open", "High", "Low", "Close", "Volume"]].reset_index(drop=True)
+
     # As reported: this snapshot is quoted by the agents as exact prices, so a
     # gap-filled cell would put the previous session's number under this date.
     data = load_ohlcv(symbol, as_of_date, fill_gaps=False)

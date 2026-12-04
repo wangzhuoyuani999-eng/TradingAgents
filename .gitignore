@@ -232,3 +232,6 @@ tools/.feishu_targets.json
 
 # ---- 临时排查脚本 ----
 /_*.py
+
+# Serena MCP 本地项目状态
+.serena/

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timezone
 
 import requests
@@ -37,15 +38,36 @@ NOTICE_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
 FAST_NEWS_URL = "https://np-weblist.eastmoney.com/comm/web/getFastNewsList"
 
 
+def _infer_market(code: str) -> str:
+    """Exchange key for a bare 6-digit A-share code (no ``.SS``/``.SZ`` suffix)."""
+    if code.startswith("6"):
+        return "SS"
+    if code.startswith(("0", "3")):
+        return "SZ"
+    if code.startswith(("4", "8")):
+        return "BJ"
+    raise ValueError(f"cannot infer exchange for A-share code {code!r}")
+
+
 def is_cn_symbol(symbol: str) -> bool:
-    """Whether ``symbol`` looks like a Shanghai/Shenzhen/Beijing listing."""
+    """Whether ``symbol`` is a Shanghai/Shenzhen/Beijing listing.
+
+    A bare 6-digit code counts. The desk's prompts, PORTFOLIO tables and
+    ``diligence.py --tickers`` all speak that form, and demanding the suffix made
+    every Eastmoney call fall through to Yahoo (2026-11-30: five diligence runs
+    reported "no usable rows" for 600885 purely because it had no ``.SS``).
+    """
     code, _, market = symbol.strip().upper().partition(".")
-    return market in _MARKET and len(code) == 6 and code.isdigit()
+    if len(code) != 6 or not code.isdigit():
+        return False
+    if not market:  # bare code — infer the exchange from the prefix
+        return code[0] in {"6", "0", "3", "4", "8"}
+    return market in _MARKET
 
 
 def to_secid(symbol: str) -> str:
     code, _, market = symbol.strip().upper().partition(".")
-    return f"{_MARKET[market]}.{code}"
+    return f"{_MARKET[market]}.{code}" if market else f"{_MARKET[_infer_market(code)]}.{code}"
 
 
 def bare_code(symbol: str) -> str:
@@ -55,6 +77,7 @@ def bare_code(symbol: str) -> str:
 def secucode(symbol: str) -> str:
     """Eastmoney's datacenter id, e.g. 600036.SH (Yahoo writes .SS)."""
     code, _, market = symbol.strip().upper().partition(".")
+    market = market or _infer_market(code)
     return f"{code}.{'SH' if market in ('SS', 'SH') else 'SZ'}"
 
 
@@ -95,21 +118,38 @@ def kline(
     end: str = "20991231",
     adjust: int = 1,
 ) -> list[dict]:
-    """Daily bars, forward-adjusted (``adjust=1``) to match yfinance auto_adjust."""
-    payload = _json(
-        _get(
-            KLINE_URL,
-            {
-                "secid": to_secid(symbol),
-                "fields1": "f1,f2,f3,f4,f5,f6",
-                "fields2": "f51,f52,f53,f54,f55,f56,f57",
-                "klt": "101",
-                "fqt": str(adjust),
-                "beg": beg,
-                "end": end,
-            },
+    """Daily bars, forward-adjusted (``adjust=1``) to match yfinance auto_adjust.
+
+    A throttled Eastmoney call answers HTTP 200 with ``data: null`` instead of an
+    error, which used to be read as "this range has no bars" — a
+    ``NoMarketDataError`` — and the analyst then reported the *symbol* as
+    uncovered or miscoded (2026-11-30: "600885 可能未被覆盖、代码映射不正确").
+    An empty payload is a vendor problem, so it is retried and then raised as
+    ``VendorUnavailableError``; only a well-formed payload with zero bars is a
+    genuine "no data for this range" (returns ``[]``).
+    """
+    params = {
+        "secid": to_secid(symbol),
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57",
+        "klt": "101",
+        "fqt": str(adjust),
+        "beg": beg,
+        "end": end,
+    }
+
+    payload: dict = {}
+    for attempt in range(3):
+        payload = _json(_get(KLINE_URL, params))
+        if isinstance(payload.get("data"), dict):
+            break
+        time.sleep(0.6 * (attempt + 1))  # 东财空 payload 多为瞬时限流
+    else:
+        raise VendorUnavailableError(
+            f"Eastmoney returned no kline payload for {symbol} ({beg}-{end}) "
+            "after 3 attempts; treat as a vendor outage, not a missing symbol"
         )
-    )
+
     data = payload.get("data") or {}
     rows = []
     for line in data.get("klines") or []:
