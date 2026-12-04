@@ -25,7 +25,7 @@ import data_sources as ds
 
 F10 = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
 
-PRICE_MIN, PRICE_MAX = 3.0, 60.0
+PRICE_MIN, PRICE_MAX = 3.0, 25.0   # v1.5：股价 ≤25 元（小资金 + 整手，留止损空间）
 AMOUNT_MIN = 1e8  # 20 日均额 1 亿
 
 
@@ -59,6 +59,7 @@ def stage0(df: pd.DataFrame) -> pd.DataFrame:
     bad = ("688", "689", "300", "301", "8", "4", "9")
     d = d[~d["code"].astype(str).str.startswith(bad)]
     assert not d["code"].astype(str).str.startswith(("688", "689", "300", "301")).any(), "板块过滤失效！"
+    assert (d["price"] <= PRICE_MAX + 1e-6).all(), f"股价过滤失效（>{PRICE_MAX}）！"
     return d
 
 
@@ -152,6 +153,9 @@ def f10_growth(code: str) -> dict:
                 _t.sleep(0.25)
                 return {
                     "yoy_net": row.get("PARENTNETPROFITTZ"),
+                    # v1.5：门槛改用扣非净利同比；单季扣非环比用于"业绩断崖"排除
+                    "kcfj_yoy": row.get("KCFJCXSYJLRTZ"),
+                    "kcfj_qoq": row.get("DJD_DEDUCTDPNP_QOQ"),
                     "yoy_rev": row.get("TOTALOPERATEREVETZ"),
                     "roe": row.get("ROEJQ"),
                     "gross": row.get("XSMLL"),
@@ -164,11 +168,15 @@ def f10_growth(code: str) -> dict:
 
 
 def main() -> None:
+    global PRICE_MAX
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage1-only", action="store_true")
     ap.add_argument("--limit", type=int, default=160, help="进入 K 线计算的股票数上限")
     ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--max-price", type=float, default=PRICE_MAX,
+                    help="股价上限（v1.5 默认 25 元）")
     args = ap.parse_args()
+    PRICE_MAX = args.max_price
 
     t0 = time.time()
     print("拉取全市场行情…")
@@ -228,11 +236,13 @@ def main() -> None:
     for row in passed.head(40).itertuples():
         g = f10_growth(row.code)
         passed.loc[passed["code"] == row.code, "yoy_net"] = g.get("yoy_net")
+        passed.loc[passed["code"] == row.code, "kcfj_yoy"] = g.get("kcfj_yoy")
+        passed.loc[passed["code"] == row.code, "kcfj_qoq"] = g.get("kcfj_qoq")
         passed.loc[passed["code"] == row.code, "yoy_rev"] = g.get("yoy_rev")
         passed.loc[passed["code"] == row.code, "roe"] = g.get("roe")
         passed.loc[passed["code"] == row.code, "gross"] = g.get("gross")
 
-    for col in ["yoy_net", "yoy_rev", "roe", "gross"]:
+    for col in ["yoy_net", "kcfj_yoy", "kcfj_qoq", "yoy_rev", "roe", "gross"]:
         if col not in passed.columns:
             passed[col] = np.nan
         passed[col] = pd.to_numeric(passed[col], errors="coerce")
@@ -241,22 +251,27 @@ def main() -> None:
 # 2026-11-30 v1.3：净利门槛 20% → 10%（双择时口径回测改善 31.8%，见 research/策略迭代日志.md）
     # 缺数据的**不放行**（否则限流会把不合格的票带进来），但单独列出来供人工复核。
     before = len(passed)
-    has_data = passed["yoy_net"].notna()
+    # v1.5：优先用扣非净利同比（KCFJCXSYJLRTZ），缺失时回退归母（PARENTNETPROFITTZ）
+    passed["gate_net"] = passed["kcfj_yoy"].fillna(passed["yoy_net"])
+    has_data = passed["gate_net"].notna()
+    # 单季扣非环比断崖（< -50%）视为周期顶，剔除
+    cliff = passed["kcfj_qoq"] < -50
     gate = passed[
         has_data
-        & (passed["yoy_net"] >= 10)
+        & (passed["gate_net"] >= 10)
         & (passed["yoy_rev"] >= 10)
+        & (~cliff)
     ].copy()
     missing = passed[~has_data]
-    print(f"  基本面硬门槛（净利≥+10%、营收≥+10%）后 {len(gate)}/{before} 只"
-          f"（另 {len(missing)} 只无财务数据，已剔除）")
+    print(f"  基本面硬门槛（扣非净利≥+10%、营收≥+10%、单季扣非环比不断崖）后 {len(gate)}/{before} 只"
+          f"（另 {len(missing)} 只无财务数据，已剔除；{int(cliff.sum())} 只环比断崖剔除）")
     passed = gate
 
     rows = []
     for r in passed.itertuples():
         f_score = 0.0
-        if pd.notna(r.yoy_net):
-            f_score += min(max(r.yoy_net, 0) / 20 * 8, 8)
+        if pd.notna(r.gate_net):
+            f_score += min(max(r.gate_net, 0) / 20 * 8, 8)
         if pd.notna(r.yoy_rev):
             f_score += min(max(r.yoy_rev, 0) / 10 * 4, 4)
         if pd.notna(r.roe):
