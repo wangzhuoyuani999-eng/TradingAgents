@@ -24,6 +24,8 @@ import pandas as pd
 import data_sources as ds
 
 F10 = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+F10_ALT = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+_F10_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://emweb.securities.eastmoney.com/"}
 
 PRICE_MIN, PRICE_MAX = 3.0, 25.0   # v1.5：股价 ≤25 元（小资金 + 整手，留止损空间）
 AMOUNT_MIN = 1e8  # 20 日均额 1 亿
@@ -133,21 +135,26 @@ def trend_score(k: pd.DataFrame) -> dict | None:
 
 
 def f10_growth(code: str) -> dict:
-    """最近一期净利/营收同比、ROE、毛利率（东财，需要代理；失败就返回空，跳过基本面门槛）。
+    """最近一期净利/营收同比、ROE、毛利率（东财；失败就返回空，跳过基本面门槛）。
 
-    高频调用会被限流（返回空），所以这里带 3 次重试 + 退避。
+    高频调用会被限流（返回空），所以带重试 + 退避，并在一个主机被拒时换备用
+    主机。空结果一律按「取数失败」处理，由调用方剔除并单独计数 —— 绝不当成
+    「没有财务数据」放行（坑 #3）。
     """
     import time as _t
+
     import requests as _rq
 
     sec = f'{code}.SH' if code.startswith("6") else f'{code}.SZ'
-    for attempt in range(3):
+    params = {
+        "reportName": "RPT_F10_FINANCE_MAINFINADATA", "columns": "ALL",
+        "filter": f'(SECUCODE="{sec}")',
+        "pageNumber": 1, "pageSize": 1, "sortColumns": "REPORT_DATE", "sortTypes": -1,
+    }
+    for attempt in range(5):
+        url = F10 if attempt % 2 == 0 else F10_ALT
         try:
-            r = _rq.get(F10, params={
-                "reportName": "RPT_F10_FINANCE_MAINFINADATA", "columns": "ALL",
-                "filter": f'(SECUCODE="{sec}")',
-                "pageNumber": 1, "pageSize": 1, "sortColumns": "REPORT_DATE", "sortTypes": -1,
-            }, headers={"User-Agent": "Mozilla/5.0"}, timeout=10).json()
+            r = _rq.get(url, params=params, headers=_F10_HEADERS, timeout=10).json()
             row = ((r.get("result") or {}).get("data") or [{}])[0]
             if row.get("PARENTNETPROFITTZ") is not None:
                 _t.sleep(0.25)

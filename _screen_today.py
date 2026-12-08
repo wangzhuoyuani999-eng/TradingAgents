@@ -45,7 +45,10 @@ def kline_today(code: str, q: dict) -> pd.DataFrame | None:
 def main() -> None:
     t0 = time.time()
     uni = sv.fetch_universe()
-    print(f"全市场 {len(uni)}")
+    uni_stats = dict(getattr(ds, "UNIVERSE_STATS", {}) or {})
+    print(f"全市场 {len(uni)}（完整={uni_stats.get('complete')}，失败页 {uni_stats.get('pages_failed')}）")
+    if not uni_stats.get("complete", len(uni) >= 4500):
+        print("⚠️ 全市场列表不完整：本次结果会漏选，不要据此定池！", flush=True)
     s0 = sv.stage0(uni)
     print(f"生存过滤后 {len(s0)}")
     cand = s0.sort_values("amount", ascending=False).head(SCAN_LIMIT)   # v1.5：扫描前 800
@@ -80,13 +83,20 @@ def main() -> None:
     df["rs_pct"] = df["ret120"].rank(pct=True)
     df["rs_score"] = (df["rs_pct"] * 20).round(1)
     df["score"] = df["trend_score"] + df["rs_score"]
-    full8 = int((df["trend_score"] >= 32).sum())
+    full8_count = int((df["trend_score"] >= 32).sum())
     passed = df[df["trend_score"] >= 28].copy().sort_values("score", ascending=False)
-    print(f"趋势 8/8 {full8} 只；7/8+ {len(passed)} 只")
+    print(f"趋势 8/8 {full8_count} 只；7/8+ {len(passed)} 只")
 
-    print(f"拉基本面（{min(len(passed), 40)} 只）…")
-    for row in passed.head(40).itertuples():
+    # v1.5.3：不再设取数上限 —— 7/8+ 池里每一只都查基本面，杜绝「未查询被当成无数据」
+    full8 = passed[passed["trend_score"] == 32]
+    rest = passed[passed["trend_score"] < 32]
+    fetch_list = pd.concat([full8, rest])
+    print(f"拉基本面（{len(fetch_list)} 只 = 8/8 {len(full8)} + 7/8 {len(rest)}，全量）…")
+    fetched_ok = 0
+    for row in fetch_list.itertuples():
         g = sv.f10_growth(row.code)
+        if g:
+            fetched_ok += 1
         for k2, v in [("yoy_net", g.get("yoy_net")), ("kcfj_yoy", g.get("kcfj_yoy")),
                       ("kcfj_qoq", g.get("kcfj_qoq")), ("yoy_rev", g.get("yoy_rev")),
                       ("roe", g.get("roe")), ("gross", g.get("gross"))]:
@@ -101,16 +111,22 @@ def main() -> None:
     ok = has & (passed["gate_net"] >= 10) & (passed["yoy_rev"] >= 10) & (~cliff)
     gate = passed[ok].copy()
     missing = passed[~has]
-    near = passed[has & ~ok]
-    print(f"基本面硬门槛后 {len(gate)}/{len(passed)}（扣非≥10% + 营收≥10% + 环比不断崖；无数据 {len(missing)} 只已剔除，{int(cliff.sum())} 只环比断崖剔除）")
+    print(f"基本面硬门槛后 {len(gate)}/{len(passed)}（扣非≥10% + 营收≥10% + 环比不断崖；"
+          f"取数失败 {len(missing)} 只、环比断崖 {int(cliff.sum())} 只）")
+    if len(missing):
+        print("  ⚠️ 取数失败的标的（接口问题，不是「没有财务数据」）：",
+              ", ".join(f"{r.code} {r.name}" for r in missing.itertuples()), flush=True)
 
     out = {
         "as_of": TODAY,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "universe_complete": bool(uni_stats.get("complete", len(uni) >= 4500)),
+        "universe_stats": uni_stats,
         "funnel": {
             "universe": len(uni), "stage0": len(s0), "kline_scan": SCAN_LIMIT,
-            "trend_full8": full8, "trend_7of8_plus": len(passed),
+            "trend_full8": full8_count, "trend_7of8_plus": len(passed),
             "fundamental_gate": len(gate), "no_fundamental_data": len(missing),
+            "fundamental_fetched_ok": fetched_ok,
         },
         "gate": [],
         "near_miss_78": [],
@@ -139,6 +155,9 @@ def main() -> None:
             "px_vs_ma20": round((r.close / r.ma20 - 1) * 100, 2),
             "ma20": round(float(r.ma20), 2),
             "yoy_net": None if pd.isna(r.yoy_net) else round(float(r.yoy_net), 2),
+            "kcfj_yoy": None if pd.isna(getattr(r, "kcfj_yoy", None)) else round(float(r.kcfj_yoy), 2),
+            "kcfj_qoq": None if pd.isna(getattr(r, "kcfj_qoq", None)) else round(float(r.kcfj_qoq), 2),
+            "gate_net": None if pd.isna(getattr(r, "gate_net", None)) else round(float(r.gate_net), 2),
             "yoy_rev": None if pd.isna(r.yoy_rev) else round(float(r.yoy_rev), 2),
             "failed_checks": [k2 for k2, v in r.checks.items() if not v],
         })

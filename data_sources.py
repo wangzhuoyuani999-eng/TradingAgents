@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 
 import pandas as pd
@@ -55,32 +56,81 @@ def _sym(code: str, index: bool = False) -> str:
     return ("sh" if code[0] == "6" else "sz") + code
 
 
-def universe(max_pages: int = 60) -> pd.DataFrame:
-    """全 A 股，按成交额降序（新浪分页，每页 100）。"""
+MIN_UNIVERSE = 4500          # 正常约 5,200 只；低于此值就是列表被截断，不是市场变小
+UNIVERSE_STATS: dict = {}    # 最近一次 universe() 的分页统计，供调用方记录
+
+
+def _universe_once(max_pages: int) -> tuple[pd.DataFrame, dict]:
     rows: list[dict] = []
+    failed: list[int] = []
+    ok_pages = 0
+    empty_streak = 0
     for page in range(1, max_pages + 1):
-        try:
-            r = _get(SINA_LIST, {"page": page, "num": 100, "sort": "amount", "asc": 0,
-                                 "node": "hs_a", "symbol": "", "_s_r_a": "page"})
-            batch = r.json()
-        except Exception:
-            break
+        batch = None
+        for attempt in range(3):
+            try:
+                r = _get(SINA_LIST, {"page": page, "num": 100, "sort": "amount", "asc": 0,
+                                     "node": "hs_a", "symbol": "", "_s_r_a": "page"}, tries=2)
+                batch = r.json()
+                break
+            except Exception:
+                time.sleep(1.0 * (attempt + 1))
+        if batch is None:
+            # 以前这里直接 break：一页被限流就丢掉后面所有页，池子从 5,223 掉到 899
+            # 还照常出结果。改成记下来、继续翻下一页。
+            failed.append(page)
+            empty_streak += 1
+            if empty_streak >= 3:
+                break
+            continue
         if not batch:
-            break
+            empty_streak += 1
+            if empty_streak >= 2:
+                break
+            continue
+        empty_streak = 0
+        ok_pages += 1
         rows.extend(batch)
-        if len(batch) < 100:
+        if len(batch) < 100 and not failed:
             break
     df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-    # 去掉指数/异常行
-    df = df[df["symbol"].astype(str).str.match(r"^(sh6|sz0|sz3)")]
-    for col in ["trade", "changepercent", "amount", "mktcap", "nmc", "per", "pb"]:
-        df[col] = pd.to_numeric(df.get(col), errors="coerce")
-    df = df.rename(columns={"code": "code", "name": "name", "trade": "price",
-                            "changepercent": "pct", "amount": "amount", "mktcap": "mktcap",
-                            "nmc": "floatcap", "per": "pe", "pb": "pb"})
-    return df.drop_duplicates(subset=["code"]).reset_index(drop=True)
+    if not df.empty:
+        df = df[df["symbol"].astype(str).str.match(r"^(sh6|sz0|sz3)")]
+        for col in ["trade", "changepercent", "amount", "mktcap", "nmc", "per", "pb"]:
+            df[col] = pd.to_numeric(df.get(col), errors="coerce")
+        df = df.rename(columns={"code": "code", "name": "name", "trade": "price",
+                                "changepercent": "pct", "amount": "amount", "mktcap": "mktcap",
+                                "nmc": "floatcap", "per": "pe", "pb": "pb"})
+        df = df.drop_duplicates(subset=["code"]).reset_index(drop=True)
+    stats = {"rows": len(df), "pages_failed": failed, "pages_ok": ok_pages}
+    return df, stats
+
+
+def universe(max_pages: int = 60, min_expected: int = MIN_UNIVERSE, retries: int = 3) -> pd.DataFrame:
+    """全 A 股，按成交额降序（新浪分页，每页 100）。
+
+    分页被限流时不再静默截断：失败的页会重试、跳过并记录，池子偏小就整体
+    重拉。2026-12-08 收盘定池时列表从 5,223 掉到 2,283（重跑一次只剩 899），
+    当时没有任何报错，漏掉的约 2,900 只票就这么消失了。
+    """
+    best = pd.DataFrame()
+    best_stats: dict = {}
+    for attempt in range(retries):
+        df, stats = _universe_once(max_pages)
+        if len(df) > len(best):
+            best, best_stats = df, stats
+        if len(df) >= min_expected:
+            break
+        time.sleep(2.0 * (attempt + 1))
+    best_stats["attempts"] = attempt + 1
+    best_stats["complete"] = len(best) >= min_expected
+    UNIVERSE_STATS.clear()
+    UNIVERSE_STATS.update(best_stats)
+    if not best_stats["complete"]:
+        print(f"[!] 全市场列表不完整：{len(best)} 只（期望 ≥{min_expected}），"
+              f"失败页 {best_stats['pages_failed']}，已重试 {best_stats['attempts']} 次",
+              file=sys.stderr)
+    return best
 
 
 def kline(code: str, n: int = 320) -> pd.DataFrame | None:
