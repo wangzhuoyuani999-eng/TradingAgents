@@ -143,35 +143,11 @@ def pick_symbol_news(items: list[dict], symbol: str, name: str, limit: int = 4) 
     return hits
 
 
-def portfolio_symbols() -> list[tuple[str, str]]:
-    """从 PORTFOLIO.md 的「持仓与止损止盈」「候选池」两节里取 (代码, 名称)。"""
-    path = ROOT / "PORTFOLIO.md"
-    if not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8")
-    out: list[tuple[str, str]] = []
-    for heading in ("## 持仓与止损止盈", "## 候选池"):
-        lines = text.splitlines()
-        try:
-            start = next(i for i, ln in enumerate(lines) if ln.startswith(heading))
-        except StopIteration:
-            continue
-        for ln in lines[start + 1:]:
-            if ln.startswith("## "):
-                break
-            if not ln.lstrip().startswith("|"):
-                continue
-            cells = [c.strip().replace("**", "") for c in ln.strip().strip("|").split("|")]
-            if len(cells) < 2:
-                continue
-            name, code = cells[0], cells[1]
-            m = re.search(r"\b(0\d{5}|3\d{5}|6\d{5})\b", code)
-            if not m or not name or "标的" in name:
-                continue
-            pair = (m.group(1), name)
-            if pair not in out:
-                out.append(pair)
-    return out
+def portfolio_symbols() -> list[tuple[str, str, str]]:
+    """(代码, 名称, 来源) —— 持仓 + 候选池 + 当日定池名单。"""
+    from tools.desk_symbols import desk_symbols
+
+    return desk_symbols()
 
 
 def fetch_symbol_news(symbol: str, name: str, items: list[dict]) -> list[str]:
@@ -196,7 +172,7 @@ def build(args) -> Path:
     items = fetch_fast_news(args.size)
     macro = pick_macro(items, args.top)
     if args.symbols:
-        targets = [(s.strip(), s.strip()) for s in args.symbols.split(",") if s.strip()]
+        targets = [(s.strip(), s.strip(), "手动指定") for s in args.symbols.split(",") if s.strip()]
     else:
         targets = portfolio_symbols()
 
@@ -218,8 +194,8 @@ def build(args) -> Path:
     md += ["", "## 三、个股新闻与公告", ""]
     if not targets:
         md += ["未检索到持仓/候选标的（PORTFOLIO.md 里没有可用代码）"]
-    for symbol, name in targets:
-        md += [f"### {symbol} {name}", ""]
+    for symbol, name, source in targets:
+        md += [f"### {symbol} {name}（{source}）", ""]
         rows = fetch_symbol_news(symbol, name, items)
         md += rows + [""]
 

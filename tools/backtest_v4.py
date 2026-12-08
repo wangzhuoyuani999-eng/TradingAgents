@@ -157,7 +157,8 @@ def sell_proceeds(price: float, shares: int) -> float:
 def run_variant(books: dict[str, pd.DataFrame], regime200: dict, regime20: dict,
                 gate_open: dict | None, timing: bool | str, capital: float = 100_000.0,
                 entry_band: bool = False, exit_mode: str = "ma20",
-                exit_exec: str = "next_open", stop_pct: float = 0.0) -> dict:
+                exit_exec: str = "next_open", stop_pct: float = 0.0,
+                cancel_on_recover: str | None = None) -> dict:
     """逐日盯市撮合。gate_open: {code: set(可买日期)}，None 表示不设门槛。"""
     dates = sorted({d for df in books.values() for d in df["date"].tolist()})
     idx_pos: dict[str, dict[str, int]] = {
@@ -173,15 +174,25 @@ def run_variant(books: dict[str, pd.DataFrame], regime200: dict, regime20: dict,
     for day in dates:
         # 1) 开盘：先卖后买
         for code in list(pending_exits):
-            pos = positions.pop(code, None)
-            info = pending_exits.pop(code)
+            info = pending_exits.get(code) or {}
+            pos = positions.get(code)
             if not pos:
+                pending_exits.pop(code, None)
                 continue
             df = books[code]
             i = idx_pos[code].get(day)
             if i is None:
+                positions.pop(code, None); pending_exits.pop(code, None)
                 cash += sell_proceeds(info["px"], pos["shares"])  # 停牌按最后估值
                 continue
+            # 「次日站稳 MA20 就不卖」：用当日开盘价代理 10:30 价
+            if cancel_on_recover and info.get("reason", "").startswith(("破MA20", "分层", "连续2日")):
+                ma20_t = df["ma20"].iloc[i]
+                probe = float(df["open"].iloc[i]) if cancel_on_recover == "open" else float(df["close"].iloc[i])
+                if pd.notna(ma20_t) and probe > float(ma20_t):
+                    pending_exits.pop(code, None)   # 撤回卖单，继续持有
+                    continue
+            positions.pop(code, None); pending_exits.pop(code, None)
             px = float(df["open"].iloc[i]) * (1 - SLIPPAGE)
             cash += sell_proceeds(px, pos["shares"])
             ret = px / pos["entry_px"] - 1
@@ -423,7 +434,19 @@ def main() -> int:
 
     if args.exit_sweep:
         print("\n=== 出场规则对比（生产配置：10/10 门槛 + MA20 解锁 + 无买区约束）===")
-        modes = ("ma20", "ma20_buf2", "ma20_2d", "tiered", "chandelier")
+        print("\n=== 「次日站稳 MA20 就不卖」对照（用次日开盘/收盘代理 10:30 价）===")
+        for mode, exec_mode, cancel in (("ma20", "next_open", None),
+                                        ("ma20", "next_open", "open"),
+                                        ("ma20", "next_open", "close"),
+                                        ("ma20_2d", "next_open", "open")):
+            st = run_variant(books, regime200, regime20, gate_cache, "ma20", args.capital,
+                             entry_band=False, exit_mode=mode, exit_exec=exec_mode,
+                             stop_pct=0.0, cancel_on_recover=cancel)
+            lbl = f"出场={mode} · 撤回={'否' if cancel is None else ('次日开盘>MA20' if cancel=='open' else '次日收盘>MA20')}"
+            rows.append({"variant": lbl, **{k: v for k, v in st.items() if k not in ("equity", "trades_detail")}})
+            print(f"  {lbl:44s} 成交 {st['trades']:3d}  胜率 {st['win_rate']*100:5.1f}%  均值 {st['avg']*100:+.2f}%  "
+                  f"PF {st['pf']:5.2f}  年化 {st['cagr']*100:+6.1f}%  回撤 {st['mdd']*100:6.1f}%  夏普 {st['sharpe']:.2f}")
+        modes = ("ma20",)
         combos = [(m, "next_open", 0.0) for m in modes]
         combos += [(m, "same_close", 0.0) for m in modes]
         combos += [(m, "next_open", 0.07) for m in modes]

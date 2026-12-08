@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -27,42 +28,26 @@ from pathlib import Path
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 OUT_DIR = ROOT / "data" / "logs"
 API = "https://reportapi.eastmoney.com/report/list"
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"}
 
 
-def portfolio_symbols() -> list[tuple[str, str]]:
-    """从 PORTFOLIO.md 的「持仓与止损止盈」「候选池」两节取 (代码, 名称)。"""
-    path = ROOT / "PORTFOLIO.md"
-    if not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8")
-    out: list[tuple[str, str]] = []
-    for heading in ("## 持仓与止损止盈", "## 候选池"):
-        lines = text.splitlines()
-        try:
-            start = next(i for i, ln in enumerate(lines) if ln.startswith(heading))
-        except StopIteration:
-            continue
-        for ln in lines[start + 1:]:
-            if ln.startswith("## "):
-                break
-            if not ln.lstrip().startswith("|"):
-                continue
-            cells = [c.strip().replace("**", "") for c in ln.strip().strip("|").split("|")]
-            if len(cells) < 2 or "标的" in cells[0]:
-                continue
-            m = re.search(r"\b(0\d{5}|3\d{5}|6\d{5})\b", cells[1])
-            if not m:
-                continue
-            pair = (m.group(1), cells[0])
-            if pair not in out:
-                out.append(pair)
-    return out
+def portfolio_symbols() -> list[tuple[str, str, str]]:
+    """(代码, 名称, 来源) —— 持仓 + 候选池 + 当日定池名单。"""
+    from tools.desk_symbols import desk_symbols
+
+    return desk_symbols()
 
 
-def fetch_reports(code: str, days: int, size: int = 30) -> list[dict]:
+def fetch_reports(code: str, days: int, size: int = 30) -> list[dict] | None:
+    """研报列表；接口失败返回 None（**不是**「没有研报」）。
+
+    以前失败和「近 N 天无研报」都返回 []，摘要里两者长得一模一样 —— 接口抖一下
+    就被写成「无券商研报」。现在失败单独标注，绝不伪装成空结果。
+    """
     end = datetime.now()
     begin = end - timedelta(days=days)
     params = {
@@ -70,15 +55,22 @@ def fetch_reports(code: str, days: int, size: int = 30) -> list[dict]:
         "ratingChange": "*", "beginTime": begin.strftime("%Y-%m-%d"),
         "endTime": end.strftime("%Y-%m-%d"), "pageNo": 1, "qType": 0, "code": code,
     }
-    try:
-        data = requests.get(API, params=params, headers=UA, timeout=12).json()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[!] {code} 研报拉取失败：{exc}", file=sys.stderr)
-        return []
-    return data.get("data") or []
+    last = ""
+    for attempt in range(3):
+        try:
+            data = requests.get(API, params=params, headers=UA, timeout=12).json()
+            return data.get("data") or []
+        except Exception as exc:  # noqa: BLE001
+            last = f"{type(exc).__name__}: {exc}"
+            time.sleep(0.8 * (attempt + 1))
+    print(f"[!] {code} 研报拉取失败：{last}", file=sys.stderr)
+    return None
 
 
-def summarize(code: str, name: str, reports: list[dict], top: int) -> list[str]:
+def summarize(code: str, name: str, reports: list[dict] | None, top: int) -> list[str]:
+    if reports is None:
+        return [f"### {code} {name}", "",
+                f"⚠️ 研报接口失败，未取到数据（**不能判定为「近 {days_global} 天无研报」**）", ""]
     if not reports:
         return [f"### {code} {name}", "", f"近 {days_global} 天无券商研报", ""]
     ratings = Counter((r.get("emRatingName") or r.get("sRatingName") or "未评级") for r in reports)
@@ -126,7 +118,7 @@ def main() -> int:
     days_global = args.days
 
     if args.symbols:
-        targets = [(s.strip(), s.strip()) for s in args.symbols.split(",") if s.strip()]
+        targets = [(s.strip(), s.strip(), "手动指定") for s in args.symbols.split(",") if s.strip()]
     else:
         targets = portfolio_symbols()
     if not targets:
@@ -135,10 +127,11 @@ def main() -> int:
 
     md = [f"# 券商研报摘要 {datetime.now():%Y-%m-%d %H:%M}", "",
           f"回看 {args.days} 天；标的 {len(targets)} 只；来源：东方财富研报中心（reportapi）", "",
-          "> 只摘字段事实（机构/日期/评级/目标价/EPS 预测），不复述卖方观点、不替其背书。", ""]
-    for code, name in targets:
+          "> 只摘字段事实（机构/日期/评级/目标价/EPS 预测），不复述卖方观点、不替其背书。",
+          "> 接口失败单独标注为「未取到」，**不写成「无研报」**。", ""]
+    for code, name, source in targets:
         reports = fetch_reports(code, args.days)
-        md += summarize(code, name, reports, args.top)
+        md += summarize(code, f"{name}（{source}）", reports, args.top)
 
     out = Path(args.out) if args.out else OUT_DIR / f"research_{datetime.now():%Y%m%d}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
