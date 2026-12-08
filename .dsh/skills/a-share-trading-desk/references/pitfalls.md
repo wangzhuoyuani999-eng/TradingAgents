@@ -222,3 +222,23 @@ LLM 尽调报告直接指出这点，并把当天的形态与量能信息作废�
 1. **本仓库保持 0.7.1 + 本地补丁**，依赖只做 patch/minor 升级，升级后必须跑 smoke：`import tradingagents` + `tradingagents --help` + `diligence.py --help` + 一次 `ds.quote()`；
 2. 想用 1.0 的 TS 版 → **另开独立目录并行**（Node 环境、重接 LLM 网关与 A 股数据源），不要把两套塞进一个仓库；
 3. 版本快照见仓库根 `requirements.lock`（`pip freeze`，92 个包），回滚时据此对齐。
+
+## 八、2026-12-08：「缺数据」的三条根因与修法（**别再每天缺**）
+
+12-08 一天之内，日报里同时出现「全市场池 5,223→2,283」「三张报表 NO_DATA_AVAILABLE」「Eastmoney 连接中断」「五只个股公告未检索到」。逐条查完，**没有一条是市场没数据**，全是链路问题：
+
+| # | 症状 | 真因 | 修法（已落地） |
+|---|---|---|---|
+| 1 | 尽调报告「利润表/资产负债表/现金流量表全部 NO_DATA_AVAILABLE」 | **东财 vendor 根本没实现这三个方法**。`fundamental_data` 配的是 `eastmoney,sec_edgar,yfinance`，router 只保留 `VENDOR_METHODS[method]` 里存在的 vendor → A 股实际落到 SEC EDGAR + 雅虎，雅虎对 `.SS/.SZ` 什么都没有。**每天缺、缺了很久** | 新增 `vendors/eastmoney/statements.py`（`get_balance_sheet` / `get_income_statement` / `get_cashflow`），按 **G 一般 / B 银行 / I 保险** 三套模板自动选，`router.py` 注册；`tests/test_eastmoney_statements.py` 8 条回归 |
+| 2 | 「Eastmoney 连接中断」→ `get_fundamentals` 整个挂 | `push2.eastmoney.com`（实时行情）从本机**常年连不上**（`RemoteDisconnected`），而 `get_fundamentals` 把它当必需项 | `client.quote()` 失败时改用**历史线最后一根 + 最新报告**推算（标记 `_derived`，PE/PB 标静态口径）；`get_fundamentals` 对行情/资金流分别降级，**报告主体照常输出** |
+| 3 | 日线整段消失 / 指标全 N/A | `push2his` 连续请求会被直接掐连接（`RemoteDisconnected`） | `client._get` 加**全局节流 0.35s + 重试 + 备用主机**（`82.push2his` / `datacenter-web`）；仍失败则 **腾讯前复权日线兜底**，每根 bar 带 `source` 字段 |
+| 4 | 全市场池 5,223 → 2,283（重跑只剩 899），**无任何报错** | `data_sources.universe()` 任何一页失败就 `break`，后面所有页直接消失 | 改为**逐页重试 3 次 → 失败记页码并继续翻 → 池子 <4,500 整体重拉**，并把 `UNIVERSE_STATS`（失败页/是否完整）暴露给调用方 |
+| 5 | 「近 30 天无券商研报」 | `research_digest.fetch_reports()` 把**接口异常**和**真的没有研报**都返回 `[]`，摘要里长得一模一样 | 失败返回 `None`，摘要写「⚠️ 研报接口失败，未取到数据（不能判定为无研报）」 |
+| 6 | 消息面/研报摘要只有 3 只持仓，**候选 601918 / 603317 完全没覆盖** | 两个 digest 只从 `PORTFOLIO.md` 两节表格取代码，当日定池的新候选还没写进去 | 新增 `tools/desk_symbols.py`：持仓 + 候选池 + **当日 `screen_today_*.json` 的过门槛/7-8 名单**，并标注每只的来源 |
+| 7 | 尽调报告「行情与估值数据全部缺失 / 无法定价」 | 12-08 那一轮 `--analysts news,fundamentals`，**没跑 market 分析师** | 尽调默认口径是 `market,news,fundamentals`；缺 market 就等于没有价格，报告必然写「无法定价」 |
+
+**判读纪律（补充）**：
+- 「数据不可用 / 接口失败」与「没有这条数据」是**两件事**，任何脚本都不许把前者写成后者；
+- 任何全市场统计（池子大小、漏斗各层）**必须带完整性标记**，不完整就明说会漏选，不许照常出结论；
+- 修完必须**当场验证**：12-08 已验证 5 只标的 × 4 个工具（银行 601398、保险 601318 走 B/I 模板）全部返回真实报表。
+

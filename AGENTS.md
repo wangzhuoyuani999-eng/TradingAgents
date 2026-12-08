@@ -88,9 +88,14 @@
 - **行情/K 线/报价**：`data_sources.py`（新浪列表 + 腾讯前复权日线 + 腾讯实时报价，**直连不走代理**）。
 - **消息面**：`tools/news_digest.py` —— 隔夜外盘（新浪：道指/纳指/纳指100/标普/费半/A50期货/恒指）+ 东财 7×24 快讯（关键词过滤）+ 持仓与候选的个股公告/快讯，输出 `data/logs/news_<YYYYMMDD>.md`。
   盘前必须跑一次、引用文件里的时间戳；**文件里没有的写「未检索到」，绝不用模型记忆补**。
-- 财务（净利/营收/ROE/毛利率）：东财 F10 接口（需要代理，失败则跳过基本面门槛）。
+- 财务（净利/营收/ROE/毛利率）：东财 F10 接口（**直连即可，不需要代理**；限流时重试并在
+  `datacenter.eastmoney.com` / `datacenter-web.eastmoney.com` 之间切换）。
+  **取数失败 = 剔除并单独计数，不得当成「没有财务数据」放行，也不得写成「数据不可用」以外的说法**。
+- 三张报表（资产负债表/利润表/现金流量表）：东财 F10，按 **G 一般 / B 银行 / I 保险** 三套模板自动选
+  （`tradingagents/dataflows/vendors/eastmoney/statements.py`）；含公告日过滤，历史日期看不到未来才披露的报表。
 - 分析结果：`data/logs/reports/<ticker>_<日期>_<时间>/`；分析统计：`data/logs/run_stats.jsonl`。
-- 价格缓存：`data/cache/<TICKER>-YFin-data.csv`，每日收盘后补当日 K 线。
+- 价格缓存：`data/cache/<代码>-YFin-data.csv`，每日收盘后补当日 K 线 →
+  `python tools/seed_price_cache.py`（自动覆盖持仓 + 候选池 + 定池名单，用腾讯前复权日线 + 收盘报价补当日 bar）。
 - 分析成本：`python cost_ledger.py`（DeepSeek 官方价；走网关时可能不适用）。
 
 ## 5. 交易台（面板）
