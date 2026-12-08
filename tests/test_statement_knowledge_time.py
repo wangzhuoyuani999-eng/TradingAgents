@@ -50,14 +50,29 @@ def test_a_current_run_is_still_served_yahoo_statements():
 
 
 @pytest.mark.unit
-def test_statements_come_from_sec_edgar_first_by_default():
+def test_statements_come_from_sec_edgar_first_for_a_us_filer():
+    """Eastmoney now serves the statements too, but only for A-shares.
+
+    For a US filer it must decline (no data) and hand over to SEC EDGAR, which
+    dates every filing — never to Yahoo, which would serve a past run figures
+    that were not public yet.
+    """
+    from tradingagents.dataflows.errors import NoMarketDataError
+
     set_config(copy.deepcopy(default_config.DEFAULT_CONFIG))
     served = []
+
+    def _declines(*a, **k):
+        served.append("eastmoney")
+        raise NoMarketDataError("AAPL", "AAPL", "Eastmoney statements cover A-shares only")
+
     chain = {name: (lambda *a, _n=name, **k: served.append(_n) or f"{_n} statements")
              for name in router.VENDOR_METHODS["get_balance_sheet"]}
+    chain["eastmoney"] = _declines
     with mock.patch.dict(router.VENDOR_METHODS, {"get_balance_sheet": chain}):
-        router.route_to_vendor("get_balance_sheet", "AAPL", "quarterly", PAST)
-    assert served == ["sec_edgar"]
+        out = router.route_to_vendor("get_balance_sheet", "AAPL", "quarterly", PAST)
+    assert served == ["eastmoney", "sec_edgar"]
+    assert out == "sec_edgar statements"
 
 
 @pytest.mark.unit

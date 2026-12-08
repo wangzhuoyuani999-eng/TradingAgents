@@ -18,8 +18,11 @@ from tradingagents.dataflows.vendors.alpha_vantage import (
     get_stock as get_alpha_vantage_stock,
 )
 from tradingagents.dataflows.vendors.eastmoney import (
+    get_balance_sheet as get_eastmoney_balance_sheet,
+    get_cashflow as get_eastmoney_cashflow,
     get_fundamentals as get_eastmoney_fundamentals,
     get_global_news as get_eastmoney_global_news,
+    get_income_statement as get_eastmoney_income_statement,
     get_indicators as get_eastmoney_indicators,
     get_news as get_eastmoney_news,
     get_stock_data as get_eastmoney_stock_data,
@@ -122,16 +125,19 @@ VENDOR_METHODS = {
     },
     "get_balance_sheet": {
         "alpha_vantage": get_alpha_vantage_balance_sheet,
+        "eastmoney": get_eastmoney_balance_sheet,
         "sec_edgar": get_sec_edgar_balance_sheet,
         "yfinance": get_yfinance_balance_sheet,
     },
     "get_cashflow": {
         "alpha_vantage": get_alpha_vantage_cashflow,
+        "eastmoney": get_eastmoney_cashflow,
         "sec_edgar": get_sec_edgar_cashflow,
         "yfinance": get_yfinance_cashflow,
     },
     "get_income_statement": {
         "alpha_vantage": get_alpha_vantage_income_statement,
+        "eastmoney": get_eastmoney_income_statement,
         "sec_edgar": get_sec_edgar_income_statement,
         "yfinance": get_yfinance_income_statement,
     },

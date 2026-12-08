@@ -30,16 +30,26 @@ def patch_get(monkeypatch):
     return _patch
 
 
+@pytest.fixture
+def no_tencent(monkeypatch):
+    """Keep the unit tests off the network: the Tencent fallback is an outage path."""
+
+    def _boom(*a, **k):
+        raise VendorUnavailableError("tencent disabled in tests")
+
+    monkeypatch.setattr(client, "_kline_tencent", _boom)
+
+
 @pytest.mark.unit
-def test_throttled_payload_is_a_vendor_outage_not_a_missing_symbol(patch_get):
+def test_throttled_payload_is_a_vendor_outage_not_a_missing_symbol(patch_get, no_tencent):
     patch_get({"rc": 0, "data": None})
 
-    with pytest.raises(VendorUnavailableError, match="no kline payload"):
+    with pytest.raises(VendorUnavailableError, match="tencent disabled"):
         client.kline("600885.SS", "20261120", "20261130")
 
 
 @pytest.mark.unit
-def test_throttled_payload_is_retried_before_failing(patch_get, monkeypatch):
+def test_throttled_payload_is_retried_before_failing(patch_get, monkeypatch, no_tencent):
     calls = []
 
     def _counting_get(*a, **k):
@@ -52,6 +62,33 @@ def test_throttled_payload_is_retried_before_failing(patch_get, monkeypatch):
     with pytest.raises(VendorUnavailableError):
         client.kline("600885.SS", "20261120", "20261130")
     assert len(calls) == 3
+
+
+@pytest.mark.unit
+def test_outage_falls_back_to_tencent_and_tags_the_source(patch_get, monkeypatch):
+    """Eastmoney's history host going down must not erase the price series."""
+    patch_get({"rc": 0, "data": None})
+    monkeypatch.setattr(client.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(
+        client, "_kline_tencent",
+        lambda *a, **k: [{"date": "2026-11-27", "open": 1.0, "close": 2.0, "high": 2.1,
+                          "low": 0.9, "volume": 100, "amount": 200.0, "source": "tencent"}],
+    )
+
+    rows = client.kline("600885.SS", "20261120", "20261130")
+    assert rows[0]["source"] == "tencent"
+
+
+@pytest.mark.unit
+def test_genuine_empty_range_does_not_call_the_fallback(patch_get, monkeypatch):
+    """A well-formed "no bars here" is a fact; another vendor must not overwrite it."""
+    patch_get({"rc": 0, "data": {"klines": []}})
+
+    def _never(*a, **k):
+        raise AssertionError("fallback must not run for a well-formed empty range")
+
+    monkeypatch.setattr(client, "_kline_tencent", _never)
+    assert client.kline("600885.SS", "20990101", "20991231") == []
 
 
 @pytest.mark.unit

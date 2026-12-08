@@ -57,20 +57,33 @@ def get_fundamentals(
         )
     report = reports[0]
 
-    lines = [f"Name: {company_name(ticker)}", f"Symbol: {ticker.upper()}"]
+    try:
+        name = company_name(ticker)
+    except Exception:  # noqa: BLE001 — never let a name lookup erase the report
+        name = report.get("SECURITY_NAME_ABBR") or ticker
+    lines = [f"Name: {name}", f"Symbol: {ticker.upper()}"]
 
     live = not as_of_date or as_of_date >= today_local()
     if live:
-        q = quote(ticker)
+        try:
+            q = quote(ticker)
+        except Exception as exc:  # noqa: BLE001 — the filed report is the point of this tool
+            q = {}
+            lines.append(f"Live quote: unavailable ({type(exc).__name__}) — valuation snapshot omitted")
         price = (q.get("f43") or 0) / 100
-        lines += [
-            f"Last Price: {price:.2f} CNY",
-            f"Market Cap: {_yi(q.get('f116'))}",
-            f"Float Market Cap: {_yi(q.get('f117'))}",
-            f"PE (TTM): {_num((q.get('f162') or 0) / 100 if q.get('f162') else None)}",
-            f"PB: {_num((q.get('f167') or 0) / 100 if q.get('f167') else None)}",
-            f"Turnover Rate: {_pct((q.get('f168') or 0) / 100 if q.get('f168') else None)}",
-        ]
+        if q:
+            note = ""
+            if q.get("_derived"):
+                note = (f"（推算：{q.get('_asof')} 收盘价 + 最新报告；实时行情接口不可用，"
+                        "PE/PB 为静态口径）")
+            lines += [
+                f"Last Price: {price:.2f} CNY{note}",
+                f"Market Cap: {_yi(q.get('f116'))}",
+                f"Float Market Cap: {_yi(q.get('f117'))}",
+                f"PE (TTM): {_num((q.get('f162') or 0) / 100 if q.get('f162') else None)}",
+                f"PB: {_num((q.get('f167') or 0) / 100 if q.get('f167') else None)}",
+                f"Turnover Rate: {_pct((q.get('f168') or 0) / 100 if q.get('f168') else None)}",
+            ]
 
     lines += [
         "",
@@ -89,7 +102,12 @@ def get_fundamentals(
     ]
 
     if live:
-        flow = money_flow(ticker, 5)
+        try:
+            flow = money_flow(ticker, 5)
+        except Exception as exc:  # noqa: BLE001 — a flow outage must not erase the report
+            flow = []
+            lines.append("")
+            lines.append(f"Capital Flow: unavailable ({type(exc).__name__}); do not infer flows.")
         if flow:
             lines += ["", "Capital Flow (主力净流入, last 5 sessions):"]
             for row in flow:
